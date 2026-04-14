@@ -1,0 +1,771 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  EC2 Multi-Window Scheduler with Manual Override Detection and SNS Notifications.
+  Supports multiple start/stop windows per day (e.g. 08:00-12:00, 14:00-20:00).
+  Detects manual start/stop actions via CloudWatch Events and sends SNS alerts.
+  Manual overrides are respected with a configurable grace period TTL.
+
+# ─────────────────────────────────────────────
+# PARAMETERS
+# ─────────────────────────────────────────────
+Parameters:
+
+  # ── Instance ──────────────────────────────
+  TargetInstanceId:
+    Type: String
+    Description: EC2 Instance ID to manage (e.g. i-0abc123def456789)
+
+  TargetTimezone:
+    Type: String
+    Default: Asia/Kolkata
+    Description: >
+      IANA timezone for the schedule windows.
+      Examples: Asia/Kolkata, UTC, US/Eastern, Asia/Tokyo
+
+  # ── Window 1 ──────────────────────────────
+  Window1StartHour:
+    Type: Number
+    Default: 8
+    MinValue: 0
+    MaxValue: 23
+    Description: Window 1 start hour (24h, in TargetTimezone)
+
+  Window1StartMinute:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 59
+
+  Window1StopHour:
+    Type: Number
+    Default: 12
+    MinValue: 0
+    MaxValue: 23
+    Description: Window 1 stop hour (24h, in TargetTimezone)
+
+  Window1StopMinute:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 59
+
+  # ── Window 2 ──────────────────────────────
+  Window2Enabled:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Enable a second scheduling window
+
+  Window2StartHour:
+    Type: Number
+    Default: 14
+    MinValue: 0
+    MaxValue: 23
+
+  Window2StartMinute:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 59
+
+  Window2StopHour:
+    Type: Number
+    Default: 20
+    MinValue: 0
+    MaxValue: 23
+
+  Window2StopMinute:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 59
+
+  # ── Window 3 (optional) ───────────────────
+  Window3Enabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Enable an optional third scheduling window
+
+  Window3StartHour:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 23
+
+  Window3StartMinute:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 59
+
+  Window3StopHour:
+    Type: Number
+    Default: 2
+    MinValue: 0
+    MaxValue: 23
+
+  Window3StopMinute:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 59
+
+  # ── Manual Override ───────────────────────
+  ManualOverrideTTLMinutes:
+    Type: Number
+    Default: 120
+    MinValue: 15
+    MaxValue: 1440
+    Description: >
+      How long (minutes) a manual start is respected before scheduler
+      resumes control. Default: 120 min (2 hours).
+
+  # ── Notifications ─────────────────────────
+  NotificationEmail:
+    Type: String
+    Description: Email address to receive SNS alerts (manual overrides, scheduler actions)
+
+  ProjectName:
+    Type: String
+    Default: ec2-scheduler
+    Description: Prefix for all resource names
+
+# ─────────────────────────────────────────────
+# CONDITIONS
+# ─────────────────────────────────────────────
+Conditions:
+  EnableWindow2: !Equals [!Ref Window2Enabled, 'true']
+  EnableWindow3: !Equals [!Ref Window3Enabled, 'true']
+
+# ─────────────────────────────────────────────
+# RESOURCES
+# ─────────────────────────────────────────────
+Resources:
+
+  # ════════════════════════════════════════════
+  # 1. SNS TOPIC + SUBSCRIPTION
+  # ════════════════════════════════════════════
+  SchedulerSNSTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-alerts'
+      DisplayName: EC2 Scheduler Alerts
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  SchedulerSNSSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref SchedulerSNSTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # ════════════════════════════════════════════
+  # 2. DYNAMODB TABLE (Override State Store)
+  # ════════════════════════════════════════════
+  OverrideStateTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${ProjectName}-override-state'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: InstanceId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: InstanceId
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # ════════════════════════════════════════════
+  # 3. IAM ROLE FOR LAMBDA
+  # ════════════════════════════════════════════
+  SchedulerLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-lambda-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: SchedulerPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: EC2Control
+                Effect: Allow
+                Action:
+                  - ec2:StartInstances
+                  - ec2:StopInstances
+                  - ec2:DescribeInstances
+                  - ec2:DescribeTags
+                  - ec2:CreateTags
+                  - ec2:DeleteTags
+                Resource: '*'
+              - Sid: DynamoOverrideState
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt OverrideStateTable.Arn
+              - Sid: SNSPublish
+                Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref SchedulerSNSTopic
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: 'arn:aws:logs:*:*:*'
+
+  # ════════════════════════════════════════════
+  # 4. LAMBDA: SCHEDULER (cron-triggered)
+  #    Starts or stops instances based on windows.
+  #    Respects manual-override TTL from DynamoDB.
+  # ════════════════════════════════════════════
+  SchedulerLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-scheduler'
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt SchedulerLambdaRole.Arn
+      Timeout: 60
+      Environment:
+        Variables:
+          INSTANCE_ID: !Ref TargetInstanceId
+          TIMEZONE: !Ref TargetTimezone
+          WINDOW1_START: !Sub '${Window1StartHour}:${Window1StartMinute}'
+          WINDOW1_STOP:  !Sub '${Window1StopHour}:${Window1StopMinute}'
+          WINDOW2_ENABLED: !Ref Window2Enabled
+          WINDOW2_START: !Sub '${Window2StartHour}:${Window2StartMinute}'
+          WINDOW2_STOP:  !Sub '${Window2StopHour}:${Window2StopMinute}'
+          WINDOW3_ENABLED: !Ref Window3Enabled
+          WINDOW3_START: !Sub '${Window3StartHour}:${Window3StartMinute}'
+          WINDOW3_STOP:  !Sub '${Window3StopHour}:${Window3StopMinute}'
+          OVERRIDE_TABLE: !Ref OverrideStateTable
+          SNS_TOPIC_ARN: !Ref SchedulerSNSTopic
+          MANUAL_OVERRIDE_TTL_MINUTES: !Ref ManualOverrideTTLMinutes
+      Code:
+        ZipFile: |
+          import os
+          import json
+          import boto3
+          import logging
+          from datetime import datetime, timezone
+          import zoneinfo
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          ec2     = boto3.client('ec2')
+          dynamodb = boto3.resource('dynamodb')
+          sns     = boto3.client('sns')
+
+          INSTANCE_ID   = os.environ['INSTANCE_ID']
+          TZ            = zoneinfo.ZoneInfo(os.environ['TIMEZONE'])
+          OVERRIDE_TABLE = os.environ['OVERRIDE_TABLE']
+          SNS_TOPIC_ARN = os.environ['SNS_TOPIC_ARN']
+          TTL_MINUTES   = int(os.environ['MANUAL_OVERRIDE_TTL_MINUTES'])
+
+          def parse_windows():
+              windows = []
+              for i in range(1, 4):
+                  enabled_key = f'WINDOW{i}_ENABLED'
+                  if i == 1 or os.environ.get(enabled_key, 'false') == 'true':
+                      start_str = os.environ[f'WINDOW{i}_START']
+                      stop_str  = os.environ[f'WINDOW{i}_STOP']
+                      sh, sm = map(int, start_str.split(':'))
+                      eh, em = map(int, stop_str.split(':'))
+                      windows.append({'start': (sh, sm), 'stop': (eh, em)})
+              return windows
+
+          def is_in_window(now_local, windows):
+              """Returns True if current local time falls inside any window."""
+              t = (now_local.hour, now_local.minute)
+              for w in windows:
+                  if w['start'] <= t < w['stop']:
+                      return True
+              return False
+
+          def get_instance_state():
+              resp = ec2.describe_instances(InstanceIds=[INSTANCE_ID])
+              return resp['Reservations'][0]['Instances'][0]['State']['Name']
+
+          def get_override_record():
+              table = dynamodb.Table(OVERRIDE_TABLE)
+              resp = table.get_item(Key={'InstanceId': INSTANCE_ID})
+              return resp.get('Item')
+
+          def publish_sns(subject, message):
+              try:
+                  sns.publish(
+                      TopicArn=SNS_TOPIC_ARN,
+                      Subject=subject,
+                      Message=message
+                  )
+              except Exception as e:
+                  logger.error(f'SNS publish failed: {e}')
+
+          def handler(event, context):
+              now_utc   = datetime.now(timezone.utc)
+              now_local = now_utc.astimezone(TZ)
+              windows   = parse_windows()
+              should_run = is_in_window(now_local, windows)
+
+              logger.info(f'Local time: {now_local.strftime("%H:%M %Z")} | Should run: {should_run}')
+
+              # Check manual override record in DynamoDB
+              override = get_override_record()
+              if override:
+                  ttl = override.get('ttl', 0)
+                  now_epoch = int(now_utc.timestamp())
+                  if ttl > now_epoch:
+                      remaining = (ttl - now_epoch) // 60
+                      logger.info(f'Manual override active. TTL expires in {remaining} min. Skipping scheduler action.')
+                      return {'status': 'skipped', 'reason': 'manual_override_active'}
+                  else:
+                      logger.info('Manual override TTL expired. Resuming scheduler control.')
+                      dynamodb.Table(OVERRIDE_TABLE).delete_item(Key={'InstanceId': INSTANCE_ID})
+
+              state = get_instance_state()
+              logger.info(f'Instance {INSTANCE_ID} current state: {state}')
+
+              if should_run and state not in ('running', 'pending'):
+                  logger.info('Scheduler: starting instance')
+                  ec2.start_instances(InstanceIds=[INSTANCE_ID])
+                  publish_sns(
+                      f'[Scheduler] EC2 {INSTANCE_ID} STARTED',
+                      f'Instance {INSTANCE_ID} was started by the scheduler.\n'
+                      f'Time: {now_local.strftime("%Y-%m-%d %H:%M %Z")}\n'
+                      f'Active window: {[str(w) for w in windows]}'
+                  )
+              elif not should_run and state in ('running',):
+                  logger.info('Scheduler: stopping instance')
+                  ec2.stop_instances(InstanceIds=[INSTANCE_ID])
+                  publish_sns(
+                      f'[Scheduler] EC2 {INSTANCE_ID} STOPPED',
+                      f'Instance {INSTANCE_ID} was stopped by the scheduler.\n'
+                      f'Time: {now_local.strftime("%Y-%m-%d %H:%M %Z")}\n'
+                      f'Outside all scheduled windows.'
+                  )
+              else:
+                  logger.info(f'No action needed. State={state}, ShouldRun={should_run}')
+
+              return {'status': 'ok', 'state': state, 'should_run': should_run}
+
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # ════════════════════════════════════════════
+  # 5. LAMBDA: MANUAL OVERRIDE DETECTOR
+  #    Triggered by CloudWatch EC2 state change events.
+  #    Detects when a human (not scheduler) starts/stops.
+  #    Tags the instance, writes DynamoDB record, sends SNS.
+  # ════════════════════════════════════════════
+  OverrideDetectorLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-override-detector'
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt SchedulerLambdaRole.Arn
+      Timeout: 30
+      Environment:
+        Variables:
+          INSTANCE_ID:    !Ref TargetInstanceId
+          OVERRIDE_TABLE: !Ref OverrideStateTable
+          SNS_TOPIC_ARN:  !Ref SchedulerSNSTopic
+          MANUAL_OVERRIDE_TTL_MINUTES: !Ref ManualOverrideTTLMinutes
+          SCHEDULER_LAMBDA_NAME: !Sub '${ProjectName}-scheduler'
+      Code:
+        ZipFile: |
+          import os
+          import json
+          import boto3
+          import logging
+          from datetime import datetime, timezone, timedelta
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          ec2      = boto3.client('ec2')
+          dynamodb = boto3.resource('dynamodb')
+          sns      = boto3.client('sns')
+          ct       = boto3.client('cloudtrail')
+
+          INSTANCE_ID         = os.environ['INSTANCE_ID']
+          OVERRIDE_TABLE      = os.environ['OVERRIDE_TABLE']
+          SNS_TOPIC_ARN       = os.environ['SNS_TOPIC_ARN']
+          TTL_MINUTES         = int(os.environ['MANUAL_OVERRIDE_TTL_MINUTES'])
+          SCHEDULER_LAMBDA    = os.environ['SCHEDULER_LAMBDA_NAME']
+
+          def get_initiator(instance_id, event_time):
+              """
+              Look up the most recent StartInstances / StopInstances CloudTrail
+              event to find who triggered the state change.
+              Falls back to 'Unknown' if CloudTrail is slow.
+              """
+              try:
+                  end   = event_time
+                  start = end - timedelta(minutes=5)
+                  resp  = ct.lookup_events(
+                      LookupAttributes=[
+                          {'AttributeKey': 'ResourceName', 'AttributeValue': instance_id}
+                      ],
+                      StartTime=start,
+                      EndTime=end,
+                      MaxResults=10
+                  )
+                  for evt in resp.get('Events', []):
+                      name = evt.get('EventName', '')
+                      if name in ('StartInstances', 'StopInstances'):
+                          detail = json.loads(evt.get('CloudTrailEvent', '{}'))
+                          identity = detail.get('userIdentity', {})
+                          arn  = identity.get('arn', '')
+                          user = identity.get('userName') or identity.get('sessionContext', {}).get('sessionIssuer', {}).get('userName', '')
+                          # If triggered by the scheduler Lambda, it is not manual
+                          if SCHEDULER_LAMBDA in arn:
+                              return None  # scheduler action, not manual
+                          return user or arn or 'IAM principal (see CloudTrail)'
+              except Exception as e:
+                  logger.warning(f'CloudTrail lookup failed: {e}')
+              return 'Unknown'
+
+          def handler(event, context):
+              logger.info(f'Event received: {json.dumps(event)}')
+
+              detail    = event.get('detail', {})
+              new_state = detail.get('state', '')
+              inst_id   = detail.get('instance-id', '')
+
+              # Only act on our target instance
+              if inst_id != INSTANCE_ID:
+                  return {'status': 'ignored', 'reason': 'different_instance'}
+
+              event_time = datetime.now(timezone.utc)
+              initiator  = get_initiator(inst_id, event_time)
+
+              if initiator is None:
+                  logger.info('State change was initiated by the scheduler Lambda. No override recorded.')
+                  return {'status': 'scheduler_action'}
+
+              logger.info(f'Manual {new_state} detected for {inst_id} by: {initiator}')
+
+              now_epoch = int(event_time.timestamp())
+
+              if new_state == 'running':
+                  # Manual START: write override record with TTL
+                  ttl = now_epoch + (TTL_MINUTES * 60)
+                  dynamodb.Table(OVERRIDE_TABLE).put_item(Item={
+                      'InstanceId': inst_id,
+                      'action':     'manual_start',
+                      'initiator':  initiator,
+                      'timestamp':  event_time.isoformat(),
+                      'ttl':        ttl
+                  })
+                  # Tag the instance
+                  ec2.create_tags(Resources=[inst_id], Tags=[
+                      {'Key': 'SchedulerOverride',    'Value': 'manual-start'},
+                      {'Key': 'SchedulerOverrideBy',  'Value': initiator[:255]},
+                      {'Key': 'SchedulerOverrideTTL', 'Value': str(ttl)}
+                  ])
+                  subject = f'[Manual Override] EC2 {inst_id} MANUALLY STARTED'
+                  message = (
+                      f'MANUAL START DETECTED\n\n'
+                      f'Instance : {inst_id}\n'
+                      f'Started by: {initiator}\n'
+                      f'Time      : {event_time.strftime("%Y-%m-%d %H:%M UTC")}\n\n'
+                      f'The scheduler will NOT stop this instance for {TTL_MINUTES} minutes.\n'
+                      f'Scheduler resumes control at: '
+                      f'{(event_time + timedelta(minutes=TTL_MINUTES)).strftime("%Y-%m-%d %H:%M UTC")}\n\n'
+                      f'To cancel the override early, delete the DynamoDB record for {inst_id} '
+                      f'in table {OVERRIDE_TABLE}.'
+                  )
+
+              elif new_state in ('stopped', 'stopping'):
+                  # Manual STOP: clear any existing override record
+                  dynamodb.Table(OVERRIDE_TABLE).delete_item(Key={'InstanceId': inst_id})
+                  # Remove override tags
+                  try:
+                      ec2.delete_tags(Resources=[inst_id], Tags=[
+                          {'Key': 'SchedulerOverride'},
+                          {'Key': 'SchedulerOverrideBy'},
+                          {'Key': 'SchedulerOverrideTTL'}
+                      ])
+                  except Exception:
+                      pass
+                  subject = f'[Manual Override] EC2 {inst_id} MANUALLY STOPPED'
+                  message = (
+                      f'MANUAL STOP DETECTED\n\n'
+                      f'Instance : {inst_id}\n'
+                      f'Stopped by: {initiator}\n'
+                      f'Time      : {event_time.strftime("%Y-%m-%d %H:%M UTC")}\n\n'
+                      f'The scheduler will resume normal control on the next scheduled window.\n'
+                      f'Any existing manual-override TTL has been cleared.'
+                  )
+              else:
+                  logger.info(f'Untracked state change: {new_state}. No action.')
+                  return {'status': 'no_action', 'state': new_state}
+
+              # Publish SNS notification
+              try:
+                  sns.publish(
+                      TopicArn=SNS_TOPIC_ARN,
+                      Subject=subject,
+                      Message=message
+                  )
+                  logger.info('SNS notification sent.')
+              except Exception as e:
+                  logger.error(f'SNS publish failed: {e}')
+
+              return {'status': 'override_recorded', 'state': new_state, 'initiator': initiator}
+
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # ════════════════════════════════════════════
+  # 6. EVENTBRIDGE RULES — CRON TRIGGERS
+  #    One rule fires at each window boundary.
+  #    All point to the same Scheduler Lambda.
+  # ════════════════════════════════════════════
+
+  # Window 1 START
+  Window1StartRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-w1-start'
+      Description: 'Window 1: start instance'
+      # EventBridge cron is always UTC — Lambda converts to local tz
+      ScheduleExpression: !Sub 'cron(${Window1StartMinute} ${Window1StartHour} * * ? *)'
+      State: ENABLED
+      Targets:
+        - Id: SchedulerLambdaTarget
+          Arn: !GetAtt SchedulerLambda.Arn
+
+  Window1StartPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt SchedulerLambda.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt Window1StartRule.Arn
+
+  # Window 1 STOP
+  Window1StopRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-w1-stop'
+      Description: 'Window 1: stop instance'
+      ScheduleExpression: !Sub 'cron(${Window1StopMinute} ${Window1StopHour} * * ? *)'
+      State: ENABLED
+      Targets:
+        - Id: SchedulerLambdaTarget
+          Arn: !GetAtt SchedulerLambda.Arn
+
+  Window1StopPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt SchedulerLambda.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt Window1StopRule.Arn
+
+  # Window 2 START (conditional)
+  Window2StartRule:
+    Type: AWS::Events::Rule
+    Condition: EnableWindow2
+    Properties:
+      Name: !Sub '${ProjectName}-w2-start'
+      Description: 'Window 2: start instance'
+      ScheduleExpression: !Sub 'cron(${Window2StartMinute} ${Window2StartHour} * * ? *)'
+      State: ENABLED
+      Targets:
+        - Id: SchedulerLambdaTarget
+          Arn: !GetAtt SchedulerLambda.Arn
+
+  Window2StartPermission:
+    Type: AWS::Lambda::Permission
+    Condition: EnableWindow2
+    Properties:
+      FunctionName: !GetAtt SchedulerLambda.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt Window2StartRule.Arn
+
+  # Window 2 STOP (conditional)
+  Window2StopRule:
+    Type: AWS::Events::Rule
+    Condition: EnableWindow2
+    Properties:
+      Name: !Sub '${ProjectName}-w2-stop'
+      Description: 'Window 2: stop instance'
+      ScheduleExpression: !Sub 'cron(${Window2StopMinute} ${Window2StopHour} * * ? *)'
+      State: ENABLED
+      Targets:
+        - Id: SchedulerLambdaTarget
+          Arn: !GetAtt SchedulerLambda.Arn
+
+  Window2StopPermission:
+    Type: AWS::Lambda::Permission
+    Condition: EnableWindow2
+    Properties:
+      FunctionName: !GetAtt SchedulerLambda.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt Window2StopRule.Arn
+
+  # Window 3 START (conditional)
+  Window3StartRule:
+    Type: AWS::Events::Rule
+    Condition: EnableWindow3
+    Properties:
+      Name: !Sub '${ProjectName}-w3-start'
+      Description: 'Window 3: start instance'
+      ScheduleExpression: !Sub 'cron(${Window3StartMinute} ${Window3StartHour} * * ? *)'
+      State: ENABLED
+      Targets:
+        - Id: SchedulerLambdaTarget
+          Arn: !GetAtt SchedulerLambda.Arn
+
+  Window3StartPermission:
+    Type: AWS::Lambda::Permission
+    Condition: EnableWindow3
+    Properties:
+      FunctionName: !GetAtt SchedulerLambda.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt Window3StartRule.Arn
+
+  # Window 3 STOP (conditional)
+  Window3StopRule:
+    Type: AWS::Events::Rule
+    Condition: EnableWindow3
+    Properties:
+      Name: !Sub '${ProjectName}-w3-stop'
+      Description: 'Window 3: stop instance'
+      ScheduleExpression: !Sub 'cron(${Window3StopMinute} ${Window3StopHour} * * ? *)'
+      State: ENABLED
+      Targets:
+        - Id: SchedulerLambdaTarget
+          Arn: !GetAtt SchedulerLambda.Arn
+
+  Window3StopPermission:
+    Type: AWS::Lambda::Permission
+    Condition: EnableWindow3
+    Properties:
+      FunctionName: !GetAtt SchedulerLambda.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt Window3StopRule.Arn
+
+  # ════════════════════════════════════════════
+  # 7. EVENTBRIDGE RULE — EC2 STATE CHANGE
+  #    Fires on any running/stopped/stopping event
+  #    for the target instance → Override Detector
+  # ════════════════════════════════════════════
+  EC2StateChangeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-ec2-state-change'
+      Description: 'Detect manual EC2 start/stop and trigger override detector'
+      EventPattern:
+        source:
+          - aws.ec2
+        detail-type:
+          - EC2 Instance State-change Notification
+        detail:
+          state:
+            - running
+            - stopped
+            - stopping
+          instance-id:
+            - !Ref TargetInstanceId
+      State: ENABLED
+      Targets:
+        - Id: OverrideDetectorTarget
+          Arn: !GetAtt OverrideDetectorLambda.Arn
+
+  EC2StateChangePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt OverrideDetectorLambda.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt EC2StateChangeRule.Arn
+
+  # ════════════════════════════════════════════
+  # 8. CLOUDWATCH LOG GROUPS (retention 30 days)
+  # ════════════════════════════════════════════
+  SchedulerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectName}-scheduler'
+      RetentionInDays: 30
+
+  OverrideDetectorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ProjectName}-override-detector'
+      RetentionInDays: 30
+
+# ─────────────────────────────────────────────
+# OUTPUTS
+# ─────────────────────────────────────────────
+Outputs:
+
+  SNSTopicArn:
+    Description: SNS Topic ARN for scheduler alerts
+    Value: !Ref SchedulerSNSTopic
+    Export:
+      Name: !Sub '${ProjectName}-sns-topic-arn'
+
+  DynamoDBTableName:
+    Description: DynamoDB table storing manual override state
+    Value: !Ref OverrideStateTable
+    Export:
+      Name: !Sub '${ProjectName}-override-table'
+
+  SchedulerLambdaArn:
+    Description: ARN of the Scheduler Lambda
+    Value: !GetAtt SchedulerLambda.Arn
+
+  OverrideDetectorLambdaArn:
+    Description: ARN of the Manual Override Detector Lambda
+    Value: !GetAtt OverrideDetectorLambda.Arn
+
+  DeploymentSummary:
+    Description: Quick summary of the deployed schedule
+    Value: !Sub >
+      Instance ${TargetInstanceId} | Timezone: ${TargetTimezone} |
+      Window1: ${Window1StartHour}:${Window1StartMinute}-${Window1StopHour}:${Window1StopMinute} |
+      Window2 enabled: ${Window2Enabled} (${Window2StartHour}:${Window2StartMinute}-${Window2StopHour}:${Window2StopMinute}) |
+      Window3 enabled: ${Window3Enabled} |
+      Manual override TTL: ${ManualOverrideTTLMinutes} min |
+      Alerts: ${NotificationEmail}
+
+  CancelOverrideInstructions:
+    Description: How to cancel an active manual override early
+    Value: !Sub >
+      To immediately cancel a manual override and restore scheduler control,
+      delete the item with InstanceId=${TargetInstanceId} from DynamoDB table ${OverrideStateTable}.
+      You can also remove the SchedulerOverride tag from the instance directly.
